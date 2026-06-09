@@ -363,6 +363,22 @@ const isExcluded = (name: string, isDirectory: boolean = false): boolean => {
   return false;
 };
 
+/**
+ * Detects a symlink whose target is an ancestor of (or equal to) its own location.
+ * Copying such a link with `dereference: true` recurses into the same tree forever and
+ * dies with ENAMETOOLONG — e.g. an AAIF `.agents/skills/<name>` entry that points back
+ * at the repo root it lives under. Returns false for broken links and ordinary symlinks.
+ */
+async function symlinkTargetIsAncestor(linkPath: string): Promise<boolean> {
+  try {
+    const targetReal = await realpath(linkPath);
+    const parentReal = await realpath(dirname(linkPath));
+    return parentReal === targetReal || parentReal.startsWith(targetReal + sep);
+  } catch {
+    return false;
+  }
+}
+
 async function copyDirectory(src: string, dest: string): Promise<void> {
   await mkdir(dest, { recursive: true });
 
@@ -375,6 +391,15 @@ async function copyDirectory(src: string, dest: string): Promise<void> {
       .map(async (entry) => {
         const srcPath = join(src, entry.name);
         const destPath = join(dest, entry.name);
+
+        // A symlink whose target is an ancestor of its own location is a cycle:
+        // dereferencing it (below) recurses into the same tree forever and the copy
+        // dies with ENAMETOOLONG — e.g. an AAIF `.agents/skills/<name>` entry pointing
+        // back at the repo root. Skip it; the rest of the skill still copies.
+        if (entry.isSymbolicLink() && (await symlinkTargetIsAncestor(srcPath))) {
+          console.warn(`Skipping self-referential symlink: ${srcPath}`);
+          return;
+        }
 
         if (entry.isDirectory()) {
           await copyDirectory(srcPath, destPath);

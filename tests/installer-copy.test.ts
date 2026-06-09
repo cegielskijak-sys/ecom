@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { installSkillForAgent } from '../src/installer.ts';
@@ -40,6 +40,46 @@ describe('installer copy mode', () => {
       );
       await expect(access(join(installedDir, 'metadata.json'))).rejects.toThrow();
       await expect(access(join(installedDir, '.git'))).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips a self-referential AAIF symlink instead of recursing (ENAMETOOLONG regression)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'add-skill-cycle-'));
+    const projectDir = join(root, 'project');
+    await mkdir(projectDir, { recursive: true });
+
+    // A skill whose root carries an AAIF self-discovery symlink pointing back at the
+    // root: .agents/skills/<name> -> ../.. . Dereference-copying it used to recurse
+    // .agents/skills/<name>/.agents/skills/<name>/... forever and die with ENAMETOOLONG.
+    const skillName = 'cycle-skill';
+    const skillDir = join(root, 'skill-root');
+    await mkdir(join(skillDir, 'scripts'), { recursive: true });
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      `---\nname: ${skillName}\ndescription: test\n---\n`,
+      'utf-8'
+    );
+    await writeFile(join(skillDir, 'scripts', 'run.sh'), '#!/bin/bash\necho hi\n', 'utf-8');
+    await mkdir(join(skillDir, '.agents', 'skills'), { recursive: true });
+    await symlink('../..', join(skillDir, '.agents', 'skills', skillName));
+
+    try {
+      const result = await installSkillForAgent(
+        { name: skillName, description: 'test', path: skillDir },
+        'codex',
+        { cwd: projectDir, mode: 'copy', global: false }
+      );
+
+      expect(result.success).toBe(true);
+
+      const installedDir = join(projectDir, '.agents/skills', skillName);
+      // The real skill files copied through unharmed...
+      await expect(access(join(installedDir, 'SKILL.md'))).resolves.toBeUndefined();
+      await expect(access(join(installedDir, 'scripts', 'run.sh'))).resolves.toBeUndefined();
+      // ...and the cyclic self-symlink was skipped rather than dereferenced into a loop.
+      await expect(access(join(installedDir, '.agents', 'skills', skillName))).rejects.toThrow();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
